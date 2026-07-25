@@ -1,0 +1,42 @@
+model: deim-s
+weights: auto
+data:
+  train:
+    images: /mnt/drive1/ekta/ovation/sankalp/models/aoi_model/data/aoi_coco/train
+    ann: /mnt/drive1/ekta/ovation/sankalp/models/aoi_model/data/aoi_coco/train/train.json
+  val:
+    images: /mnt/drive1/ekta/ovation/sankalp/models/aoi_model/data/aoi_coco/val
+    ann: /mnt/drive1/ekta/ovation/sankalp/models/aoi_model/data/aoi_coco/val/val.json
+  names:
+  - AOI
+epochs: 80
+imgsz:
+- 1024
+- 1024
+batch: 16
+device: null
+workers: 4
+amp: true
+project: runs/train
+name: aoi_s1
+optimizer:
+  type: AdamW
+  lr0: 0.0004
+  weight_decay: 0.0001
+  betas:
+  - 0.9
+  - 0.999
+lr_scheduler:
+  name: flatcosine
+  lrf: 0.5
+augment:
+  mosaic: 1.0
+  photometric_distort: 0.5
+  zoom_out: 0.5
+  iou_crop: 0.8
+  fliplr: 0.5
+  mixup: 0.5
+ema:
+  enabled: true
+  decay: 0.9999
+  warmups: 1000

@@ -1,0 +1,46 @@
+[project]
+name = "easydeim"
+version = "0.1.0"
+description = "An ultralytics-style wrapper around Intellindust-AI-Lab/DEIM (object detection only)"
+license = "Apache-2.0"
+authors = [
+    { name = "Sankalp Kumar", email = "sk20062k@gmail.com" }
+]
+requires-python = ">=3.11"
+dependencies = [
+    "torch>=2.0.1",
+    "torchvision>=0.15.2",
+    "faster-coco-eval>=1.6.5",
+    "PyYAML",
+    "tensorboard",
+    "scipy",
+    "calflops",
+    "transformers",
+    "numpy",
+    "opencv-python",
+    "Pillow",
+    "matplotlib",
+    "gdown",
+]
+
+[project.optional-dependencies]
+export = ["onnx", "onnxruntime", "onnxsim"]
+
+[project.scripts]
+deim = "easydeim.cli:main"
+
+[build-system]
+requires = ["uv_build>=0.10.9,<0.11.0"]
+build-backend = "uv_build"
+
+# The host driver here (560.35, CUDA 12.6) is older than the cu13x wheels PyPI
+# resolves to by default; pin to the cu121 wheel index instead so torch.cuda
+# actually initializes.
+[tool.uv.sources]
+torch = [{ index = "pytorch-cu121" }]
+torchvision = [{ index = "pytorch-cu121" }]
+
+[[tool.uv.index]]
+name = "pytorch-cu121"
+url = "https://download.pytorch.org/whl/cu121"
+explicit = true

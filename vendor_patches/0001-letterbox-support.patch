@@ -1,0 +1,260 @@
+diff --git a/configs/base/dataloader.yml b/configs/base/dataloader.yml
+index 364d65e..f0a227b 100644
+--- a/configs/base/dataloader.yml
++++ b/configs/base/dataloader.yml
+@@ -24,7 +24,7 @@ train_dataloader:
+     stop_epoch: 72 # epoch in [72, ~) stop `multiscales`
+ 
+   shuffle: True
+-  total_batch_size: 32 # total batch size equals to 32 (4 * 8)
++  total_batch_size: 16 # total batch size equals to 32 (4 * 8)
+   num_workers: 4
+ 
+ 
+@@ -35,5 +35,5 @@ val_dataloader:
+         - {type: Resize, size: [640, 640], }
+         - {type: ConvertPILImage, dtype: 'float32', scale: True}
+   shuffle: False
+-  total_batch_size: 64
++  total_batch_size: 32
+   num_workers: 4
+diff --git a/engine/data/transforms/__init__.py b/engine/data/transforms/__init__.py
+index 5567d6b..061c258 100644
+--- a/engine/data/transforms/__init__.py
++++ b/engine/data/transforms/__init__.py
+@@ -12,6 +12,7 @@ from ._transforms import (
+     RandomHorizontalFlip,
+     Resize,
+     PadToSize,
++    LetterBox,
+     SanitizeBoundingBoxes,
+     RandomCrop,
+     Normalize,
+diff --git a/engine/data/transforms/_transforms.py b/engine/data/transforms/_transforms.py
+index 31588df..7f5d4d7 100644
+--- a/engine/data/transforms/_transforms.py
++++ b/engine/data/transforms/_transforms.py
+@@ -54,23 +54,44 @@ class PadToSize(T.Pad):
+         Mask,
+         BoundingBoxes,
+     )
+-    def _get_params(self, flat_inputs: List[Any]) -> Dict[str, Any]:
+-        sp = F.get_spatial_size(flat_inputs[0])
++    def _compute_params(self, flat_inputs: List[Any]) -> Dict[str, Any]:
++        get_size_fn = getattr(F, 'get_size', None) or F.get_spatial_size
++        sp = get_size_fn(flat_inputs[0])
+         h, w = self.size[1] - sp[0], self.size[0] - sp[1]
+         self.padding = [0, 0, w, h]
+         return dict(padding=self.padding)
+ 
++    # See LetterBox above for why both names are defined (torchvision >=0.17
++    # renamed `T.Pad`'s own `transform()` too, so without this override
++    # `T.Pad`'s real implementation runs with the stale `self.padding=0` set at
++    # `__init__`, silently turning this into a no-op pad).
++    def _get_params(self, flat_inputs: List[Any]) -> Dict[str, Any]:
++        return self._compute_params(flat_inputs)
++
++    def make_params(self, flat_inputs: List[Any]) -> Dict[str, Any]:
++        return self._compute_params(flat_inputs)
++
+     def __init__(self, size, fill=0, padding_mode='constant') -> None:
+         if isinstance(size, int):
+             size = (size, size)
+         self.size = size
+         super().__init__(0, fill, padding_mode)
+ 
+-    def _transform(self, inpt: Any, params: Dict[str, Any]) -> Any:
+-        fill = self._fill[type(inpt)]
++    def _apply(self, inpt: Any, params: Dict[str, Any]) -> Any:
++        try:
++            from torchvision.transforms.v2._utils import _get_fill
++            fill = _get_fill(self._fill, type(inpt))
++        except ImportError:
++            fill = self._fill[type(inpt)]
+         padding = params['padding']
+         return F.pad(inpt, padding=padding, fill=fill, padding_mode=self.padding_mode)  # type: ignore[arg-type]
+ 
++    def _transform(self, inpt: Any, params: Dict[str, Any]) -> Any:
++        return self._apply(inpt, params)
++
++    def transform(self, inpt: Any, params: Dict[str, Any]) -> Any:
++        return self._apply(inpt, params)
++
+     def __call__(self, *inputs: Any) -> Any:
+         outputs = super().forward(*inputs)
+         if len(outputs) > 1 and isinstance(outputs[1], dict):
+@@ -78,6 +99,74 @@ class PadToSize(T.Pad):
+         return outputs
+ 
+ 
++@register()
++class LetterBox(T.Pad):
++    _transformed_types = (
++        PIL.Image.Image,
++        Image,
++        Video,
++        Mask,
++        BoundingBoxes,
++    )
++
++    def __init__(self, size, fill=114, padding_mode='constant') -> None:
++        if isinstance(size, int):
++            size = (size, size)
++        self.size = size  # (h, w)
++        super().__init__(0, fill, padding_mode)
++
++    def _compute_params(self, flat_inputs: List[Any]) -> Dict[str, Any]:
++        # torchvision >=0.17 renamed `get_spatial_size` -> `get_size`.
++        get_size_fn = getattr(F, 'get_size', None) or F.get_spatial_size
++        h, w = get_size_fn(flat_inputs[0])
++        target_h, target_w = self.size
++        scale = min(target_h / h, target_w / w)
++        new_h, new_w = round(h * scale), round(w * scale)
++        pad_h, pad_w = target_h - new_h, target_w - new_w
++        top, left = pad_h // 2, pad_w // 2
++        bottom, right = pad_h - top, pad_w - left
++        self.padding = [left, top, right, bottom]
++        self.scale = scale
++        return dict(new_size=[new_h, new_w], padding=self.padding)
++
++    # torchvision >=0.17 renamed the transform-override hooks from the private
++    # `_get_params`/`_transform` to public `make_params`/`transform`; define both
++    # names (delegating to the same implementation) so this works whichever API
++    # the installed torchvision dispatches through.
++    def _get_params(self, flat_inputs: List[Any]) -> Dict[str, Any]:
++        return self._compute_params(flat_inputs)
++
++    def make_params(self, flat_inputs: List[Any]) -> Dict[str, Any]:
++        return self._compute_params(flat_inputs)
++
++    def _apply(self, inpt: Any, params: Dict[str, Any]) -> Any:
++        inpt = F.resize(inpt, params['new_size'])
++        try:
++            # torchvision >=0.17 resolves per-type fill via this helper instead of
++            # a plain `self._fill[type(inpt)]` dict lookup.
++            from torchvision.transforms.v2._utils import _get_fill
++            fill = _get_fill(self._fill, type(inpt))
++        except ImportError:
++            fill = self._fill[type(inpt)]
++        return F.pad(inpt, padding=params['padding'], fill=fill, padding_mode=self.padding_mode)  # type: ignore[arg-type]
++
++    def _transform(self, inpt: Any, params: Dict[str, Any]) -> Any:
++        return self._apply(inpt, params)
++
++    def transform(self, inpt: Any, params: Dict[str, Any]) -> Any:
++        return self._apply(inpt, params)
++
++    def __call__(self, *inputs: Any) -> Any:
++        outputs = super().forward(*inputs)
++        if len(outputs) > 1 and isinstance(outputs[1], dict):
++            # Recorded so PostProcessor can invert the uniform scale + padding
++            # (a plain stretch-Resize needs only orig_size to invert; letterbox
++            # also needs the scale and left/top pad it applied).
++            outputs[1]['letterbox_scale'] = torch.tensor(self.scale, dtype=torch.float32)
++            outputs[1]['letterbox_pad'] = torch.tensor(self.padding[:2], dtype=torch.float32)  # [left, top]
++        return outputs
++
++
+ @register()
+ class RandomIoUCrop(T.RandomIoUCrop):
+     def __init__(self, min_scale: float = 0.3, max_scale: float = 1, min_aspect_ratio: float = 0.5, max_aspect_ratio: float = 2, sampler_options: Optional[List[float]] = None, trials: int = 40, p: float = 1.0):
+@@ -113,6 +202,13 @@ class ConvertBoxes(T.Transform):
+ 
+         return inpt
+ 
++    # torchvision >=0.17 dispatches through `transform()`, not the private
++    # `_transform()` above; direct `T.Transform` subclasses (unlike `T.Pad`
++    # subclasses, which inherit a working default) have no fallback and raise
++    # NotImplementedError without this.
++    def transform(self, inpt: Any, params: Dict[str, Any]) -> Any:
++        return self._transform(inpt, params)
++
+ 
+ @register()
+ class ConvertPILImage(T.Transform):
+@@ -135,3 +231,7 @@ class ConvertPILImage(T.Transform):
+         inpt = Image(inpt)
+ 
+         return inpt
++
++    # See ConvertBoxes.transform above for why this alias is needed.
++    def transform(self, inpt: Any, params: Dict[str, Any]) -> Any:
++        return self._transform(inpt, params)
+diff --git a/engine/deim/postprocessor.py b/engine/deim/postprocessor.py
+index ff66842..f48228c 100644
+--- a/engine/deim/postprocessor.py
++++ b/engine/deim/postprocessor.py
+@@ -26,7 +26,8 @@ class PostProcessor(nn.Module):
+         'num_classes',
+         'use_focal_loss',
+         'num_top_queries',
+-        'remap_mscoco_category'
++        'remap_mscoco_category',
++        'eval_spatial_size',
+     ]
+ 
+     def __init__(
+@@ -34,25 +35,41 @@ class PostProcessor(nn.Module):
+         num_classes=80,
+         use_focal_loss=True,
+         num_top_queries=300,
+-        remap_mscoco_category=False
++        remap_mscoco_category=False,
++        eval_spatial_size=None,
+     ) -> None:
+         super().__init__()
+         self.use_focal_loss = use_focal_loss
+         self.num_top_queries = num_top_queries
+         self.num_classes = int(num_classes)
+         self.remap_mscoco_category = remap_mscoco_category
++        self.eval_spatial_size = eval_spatial_size
+         self.deploy_mode = False
+ 
+     def extra_repr(self) -> str:
+         return f'use_focal_loss={self.use_focal_loss}, num_classes={self.num_classes}, num_top_queries={self.num_top_queries}'
+ 
+     # def forward(self, outputs, orig_target_sizes):
+-    def forward(self, outputs, orig_target_sizes: torch.Tensor):
++    def forward(self, outputs, orig_target_sizes: torch.Tensor, letterbox_scale: torch.Tensor = None, letterbox_pad: torch.Tensor = None):
+         logits, boxes = outputs['pred_logits'], outputs['pred_boxes']
+         # orig_target_sizes = torch.stack([t["orig_size"] for t in targets], dim=0)
+ 
+         bbox_pred = torchvision.ops.box_convert(boxes, in_fmt='cxcywh', out_fmt='xyxy')
+-        bbox_pred *= orig_target_sizes.repeat(1, 2).unsqueeze(1)
++
++        if letterbox_scale is not None and letterbox_pad is not None:
++            # Predictions are normalized against eval_spatial_size, which LetterBox
++            # produced via a uniform scale + [left, top] pad (not a per-axis stretch),
++            # so orig_target_sizes alone can't invert it -- undo scale+pad first, then
++            # go back through the eval canvas size before returning to orig-size pixels.
++            assert self.eval_spatial_size is not None, 'eval_spatial_size must be set to unletterbox predictions'
++            eval_h, eval_w = self.eval_spatial_size
++            size_whwh = torch.tensor([eval_w, eval_h, eval_w, eval_h], device=bbox_pred.device, dtype=bbox_pred.dtype)
++            bbox_pred = bbox_pred * size_whwh
++            pad_whwh = torch.cat([letterbox_pad, letterbox_pad], dim=-1).to(bbox_pred.dtype)  # [B, 4] = left, top, left, top
++            bbox_pred = bbox_pred - pad_whwh.unsqueeze(1)
++            bbox_pred = bbox_pred / letterbox_scale.to(bbox_pred.dtype).view(-1, 1, 1)
++        else:
++            bbox_pred *= orig_target_sizes.repeat(1, 2).unsqueeze(1)
+ 
+         if self.use_focal_loss:
+             scores = F.sigmoid(logits)
+diff --git a/engine/solver/det_engine.py b/engine/solver/det_engine.py
+index 5d53dda..f35822f 100644
+--- a/engine/solver/det_engine.py
++++ b/engine/solver/det_engine.py
+@@ -145,7 +145,13 @@ def evaluate(model: torch.nn.Module, criterion: torch.nn.Module, postprocessor,
+ 
+         orig_target_sizes = torch.stack([t["orig_size"] for t in targets], dim=0)
+ 
+-        results = postprocessor(outputs, orig_target_sizes)
++        if 'letterbox_scale' in targets[0]:
++            letterbox_scale = torch.stack([t['letterbox_scale'] for t in targets], dim=0)
++            letterbox_pad = torch.stack([t['letterbox_pad'] for t in targets], dim=0)
++        else:
++            letterbox_scale, letterbox_pad = None, None
++
++        results = postprocessor(outputs, orig_target_sizes, letterbox_scale=letterbox_scale, letterbox_pad=letterbox_pad)
+ 
+         # if 'segm' in postprocessor.keys():
+         #     target_sizes = torch.stack([t["size"] for t in targets], dim=0)
